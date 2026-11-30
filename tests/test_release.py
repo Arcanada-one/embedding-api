@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -8,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+import yaml
+
 from deploy import broker, notify_failure, prepare_cache, release_gate
 
 A = "a" * 40
@@ -15,6 +18,45 @@ B = "b" * 40
 FAKE_TOKEN = "synthetic_header_fixture"
 ROOT = Path(__file__).resolve().parents[1]
 QUALIFIED = {"RELEASE_ENABLED": "1", "BROKER_SHA256": "1" * 64, "UNIT_SHA256": "2" * 64}
+WORKFLOWS = ROOT / ".github/workflows"
+PUBLIC_RUN_EXPRESSIONS = {
+    "dependabot-auto-merge.yml": {"github.event.repository.default_branch", "github.workflow"},
+}
+
+
+def assert_public_run_expressions(source, jobs_by_name, allowed):
+    for job, steps in jobs_by_name:
+        for step in steps:
+            for expression in re.findall(r"\$\{\{(.*?)\}\}", step.get("run", ""), flags=re.DOTALL):
+                if expression.strip() not in allowed:
+                    raise AssertionError(
+                        f"{source}: {job}/{step.get('name', 'unnamed')} has an unapproved run expression"
+                    )
+
+
+class WorkflowCredentialTest(unittest.TestCase):
+    def test_run_bodies_use_only_approved_public_expressions(self):
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            workflow = yaml.safe_load(path.read_text())
+            jobs = ((name, job.get("steps", [])) for name, job in workflow["jobs"].items())
+            assert_public_run_expressions(path.name, jobs, PUBLIC_RUN_EXPRESSIONS.get(path.name, set()))
+
+        for path in sorted((ROOT / ".github/actions").rglob("action.y*ml")):
+            action = yaml.safe_load(path.read_text())
+            assert_public_run_expressions(path.name, [("action", action["runs"].get("steps", []))], set())
+
+    def test_run_expression_guard_rejects_credential_interpolation_in_quality_step(self):
+        workflow = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())
+        job = workflow["jobs"]["quality"]
+        for expression in (
+            "secrets.FIXTURE",
+            "github['token']",
+            "env.FIXTURE",
+            "steps.fixture.outputs.value",
+        ):
+            with self.subTest(expression=expression), self.assertRaisesRegex(AssertionError, "quality/"):
+                job["steps"][-1]["run"] = 'printf "%s" "${{ ' + expression + ' }}"'
+                assert_public_run_expressions("ci.yml", [("quality", job["steps"])], set())
 
 
 class GateTest(unittest.TestCase):
@@ -105,51 +147,47 @@ class GateTest(unittest.TestCase):
         self.assertEqual(command.call_args.kwargs["input"], f"push {A}\n")
 
     def test_workflow_shell_delivers_credential_only_on_stdin(self):
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text().splitlines()
-        names = (
-            "Verify main tip and release qualification",
-            "Check the live main tip and invoke the release broker",
+        workflow = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())
+        cases = (
+            ("admit", "GITHUB_TOKEN", "release_credential", ["-m", "deploy.release_gate", "early"]),
+            ("activation", "GITHUB_TOKEN", "release_credential", ["-m", "deploy.release_gate", "late"]),
+            ("activation-failure", "OPSBOT_API_KEY", "notification_credential", ["-m", "deploy.notify_failure"]),
         )
+        steps = {
+            step.get("id"): step["run"] for job in workflow["jobs"].values() for step in job["steps"] if "run" in step
+        }
         with tempfile.TemporaryDirectory() as tmp:
-            boundary = (
-                "#!/usr/bin/python3\nimport os, sys\n"
-                f"if {FAKE_TOKEN!r} in os.environ.values():\n"
-                "    raise SystemExit('fixture credential reached an external process environment')\n"
-            )
-            helper = Path(tmp) / "python3"
-            helper.write_text(boundary + "import json\nprint(json.dumps([sys.argv[1:], sys.stdin.read()]))\n")
-            helper.chmod(0o700)
-            wrapper = Path(tmp) / "env"
-            wrapper.write_text(boundary + "os.execv('/usr/bin/env', ['env', *sys.argv[1:]])\n")
-            wrapper.chmod(0o700)
-            env = {
-                "PATH": f"{tmp}:{os.defpath}",
-                "GITHUB_TOKEN": FAKE_TOKEN,
-                "release_credential": FAKE_TOKEN,
-                "GITHUB_EVENT_NAME": "push",
-                "GITHUB_REF": release_gate.MAIN,
-                "GITHUB_SHA": A,
-                "RELEASE_SHA": A,
-            }
-            for name in names:
-                with self.subTest(step=name):
-                    step = workflow.index(f"      - name: {name}")
-                    start = workflow.index("        run: |", step) + 1
-                    end = next(
-                        (
-                            i
-                            for i in range(start, len(workflow))
-                            if workflow[i] and not workflow[i].startswith(" " * 10)
-                        ),
-                        len(workflow),
+            for step_id, credential, scratch, module in cases:
+                with self.subTest(step=step_id):
+                    boundary = (
+                        "#!/usr/bin/python3\nimport os, sys\n"
+                        f"if {credential!r} in os.environ or {scratch!r} in os.environ "
+                        f"or {FAKE_TOKEN!r} in os.environ.values():\n"
+                        "    raise SystemExit('fixture credential reached an external process environment')\n"
                     )
-                    script = "\n".join(line[10:] for line in workflow[start:end])
+                    helper = Path(tmp) / "python3"
+                    helper.write_text(boundary + "import json\nprint(json.dumps([sys.argv[1:], sys.stdin.read()]))\n")
+                    helper.chmod(0o700)
+                    wrapper = Path(tmp) / "env"
+                    wrapper.write_text(boundary + "os.execv('/usr/bin/env', ['env', *sys.argv[1:]])\n")
+                    wrapper.chmod(0o700)
+                    env = {
+                        "PATH": f"{tmp}:{os.defpath}",
+                        credential: FAKE_TOKEN,
+                        scratch: FAKE_TOKEN,
+                        "GITHUB_EVENT_NAME": "push",
+                        "GITHUB_REF": release_gate.MAIN,
+                        "GITHUB_SHA": A,
+                        "RELEASE_SHA": A,
+                    }
                     result = subprocess.run(
-                        ["bash", "-aec", script], env=env, capture_output=True, text=True, check=False
+                        ["bash", "-aexc", steps[step_id]], env=env, capture_output=True, text=True, check=False
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     argv, data = json.loads(result.stdout)
-                    self.assertNotIn(FAKE_TOKEN, argv)
+                    suffix = ["push", release_gate.MAIN, A, A] if step_id != "activation-failure" else []
+                    self.assertEqual(argv, [*module, *suffix])
+                    self.assertNotIn(FAKE_TOKEN, result.stderr)
                     self.assertEqual(data, FAKE_TOKEN + "\n")
 
     def test_nonstandard_json_constants_in_unchecked_fields_fail_closed(self):
@@ -297,6 +335,63 @@ class BrokerTest(unittest.TestCase):
         with patch.object(broker, "source_tip", return_value=B), self.assertRaisesRegex(broker.Refusal, "live main"):
             broker.matches_tip(Path("/unused-fixture"), "workflow_dispatch", A)
 
+    def test_cutover_rechecks_main_after_stop_before_touching_link_or_unit(self):
+        cases = (
+            ("push", B, None, broker.SUPERSEDED),
+            ("workflow_dispatch", B, None, "ceased to be live main"),
+            ("push", A, OSError("source unavailable"), "source unavailable"),
+            ("workflow_dispatch", A, OSError("source unavailable"), "source unavailable"),
+        )
+        for event, after_stop, read_error, expected in cases:
+            with (
+                self.subTest(event=event, after_stop=after_stop, read_error=read_error),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                root = Path(tmp)
+                candidate, previous = root / A, root / B
+                current, unit, template = root / "current", root / broker.UNIT.name, root / "template"
+                candidate.mkdir()
+                previous.mkdir()
+                current.symlink_to(previous)
+                unit.write_bytes(b"prior unit")
+                unit.chmod(0o640)
+                template.write_bytes(b"next unit")
+
+                operations = Mock()
+                operations.tip.side_effect = [A, A, read_error or after_stop]
+                with (
+                    patch.multiple(broker, ROOT=root, CURRENT=current, UNIT=unit, TEMPLATE=template),
+                    patch.object(broker, "qualify_host"),
+                    patch.object(broker, "host_lock"),
+                    patch.object(broker, "source_tip", operations.tip),
+                    patch.object(broker, "previous_release", return_value=(previous, B, b"prior unit", 0o640)),
+                    patch.object(broker, "prepare_release", return_value=candidate),
+                    patch.object(broker, "verify_service", operations.verify),
+                    patch.object(broker, "systemctl", operations.service),
+                    patch.object(broker, "switch_release", operations.switch),
+                ):
+                    if expected == broker.SUPERSEDED:
+                        self.assertEqual(broker.deploy(event, A), expected)
+                    else:
+                        with self.assertRaisesRegex((broker.Refusal, OSError), expected):
+                            broker.deploy(event, A)
+                repository = operations.tip.call_args.args[0]
+                self.assertEqual(
+                    operations.mock_calls,
+                    [
+                        call.tip(repository),
+                        call.verify(B),
+                        call.tip(repository),
+                        call.service("stop", unit.name),
+                        call.tip(repository),
+                        call.service("start", unit.name),
+                        call.verify(B),
+                    ],
+                )
+                self.assertEqual(current.resolve(), previous)
+                self.assertEqual(unit.read_bytes(), b"prior unit")
+                self.assertEqual(stat.S_IMODE(unit.stat().st_mode), 0o640)
+
     def test_readiness_checks_model_and_both_embedding_vectors(self):
         health = {"status": "ok", "revision": A, "model": broker.MODEL, "dimension": 1024}
         item = {"index": 0, "dense": [0.25] * 1024, "sparse_weights": {"107": 0.5}}
@@ -340,9 +435,12 @@ class BrokerTest(unittest.TestCase):
                 unit.chmod(0o640)
                 with (
                     patch.multiple(broker, ROOT=root, CURRENT=current, UNIT=unit),
+                    patch.object(broker, "source_tip", return_value=B),
                     self.assertRaisesRegex(broker.Refusal, f"rollback verified at {A}"),
                 ):
-                    broker.restore_or_activate(candidate, b"next unit", previous, A, b"prior unit", 0o640)
+                    broker.restore_or_activate(
+                        candidate, b"next unit", previous, A, b"prior unit", 0o640, repository=root, event="push"
+                    )
                 self.assertEqual(current.resolve(), previous)
                 self.assertEqual(unit.read_bytes(), b"prior unit")
                 self.assertEqual(unit.stat().st_mode & 0o777, 0o640)
@@ -354,8 +452,24 @@ class BrokerTest(unittest.TestCase):
     def test_rollback_health_failure_is_not_reported_as_recovery(self):
         with (
             patch.object(broker, "systemctl"),
+            patch.object(broker, "source_tip", return_value=B),
             patch.object(broker, "switch_release"),
             patch.object(broker, "verify_service", side_effect=broker.Refusal("unhealthy")),
             self.assertRaisesRegex(broker.Refusal, "recovery could not be verified"),
         ):
-            broker.restore_or_activate(Path(B), b"next unit", Path(A), A, b"prior unit", 0o644)
+            broker.restore_or_activate(
+                Path(B), b"next unit", Path(A), A, b"prior unit", 0o644, repository=Path("/fixture"), event="push"
+            )
+
+    def test_failed_predecessor_restart_is_a_failure_even_for_stale_push(self):
+        with (
+            patch.object(broker, "systemctl"),
+            patch.object(broker, "source_tip", return_value=B),
+            patch.object(broker, "switch_release") as switch,
+            patch.object(broker, "verify_service", side_effect=broker.Refusal("unhealthy")),
+            self.assertRaisesRegex(broker.Refusal, "previous release could not be verified"),
+        ):
+            broker.restore_or_activate(
+                Path(A), b"next unit", Path(B), B, b"prior unit", 0o644, repository=Path("/fixture"), event="push"
+            )
+        switch.assert_not_called()

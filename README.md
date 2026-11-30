@@ -168,6 +168,11 @@ approved model before copying it. Leave existing model data in place.
 The GitHub `deploy-embedding-api` queue serializes activation jobs without
 cancelling the one in progress. Stale queued pushes skip at the live-tip gate.
 The Root broker takes `/run/embedding-api-release.lock` for the host transaction.
+It checks main again after stopping the service and before changing the unit or
+release link. A stale or unavailable tip restarts and verifies the current
+release. Stale pushes then skip, stale manual runs fail, and an unavailable
+tip fails either run. Root must inspect a staged release left by a failed
+attempt before retrying that SHA.
 A manual broker invocation uses the same lock. On contention the broker refuses
 immediately, so wait for the active transaction and dispatch the current SHA
 again. Retire the legacy uncoordinated deployment path before enabling.

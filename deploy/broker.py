@@ -309,11 +309,36 @@ def switch_release(release: Path, unit: bytes, mode: int):
     systemctl("daemon-reload")
 
 
+def restart_predecessor(revision: str):
+    try:
+        systemctl("start", UNIT.name)
+        verify_service(revision)
+    except Exception:
+        raise Refusal("Cutover refused; previous release could not be verified. Root intervention required") from None
+
+
 def restore_or_activate(
-    candidate: Path, new_unit: bytes, previous: Path, old_revision: str, old_unit: bytes, old_mode: int
-):
+    candidate: Path,
+    new_unit: bytes,
+    previous: Path,
+    old_revision: str,
+    old_unit: bytes,
+    old_mode: int,
+    *,
+    repository: Path,
+    event: str,
+) -> bool:
     try:
         systemctl("stop", UNIT.name)
+        current = matches_tip(repository, event, candidate.name)
+    except Exception:
+        restart_predecessor(old_revision)
+        raise
+    if not current:
+        restart_predecessor(old_revision)
+        return False
+
+    try:
         switch_release(candidate, new_unit, 0o644)
         systemctl("start", UNIT.name)
         verify_service(candidate.name)
@@ -326,6 +351,7 @@ def restore_or_activate(
         except Exception:
             raise Refusal("Activation failed; recovery could not be verified. Root intervention required") from None
         raise Refusal(f"Activation failed; rollback verified at {old_revision}") from None
+    return True
 
 
 def qualify_host():
@@ -369,7 +395,17 @@ def deploy(event: str, revision: str) -> int:
         )
         if not matches_tip(repository, event, revision):
             return SUPERSEDED
-        restore_or_activate(candidate, TEMPLATE.read_bytes(), previous, old_revision, old_unit, old_mode)
+        if not restore_or_activate(
+            candidate,
+            TEMPLATE.read_bytes(),
+            previous,
+            old_revision,
+            old_unit,
+            old_mode,
+            repository=repository,
+            event=event,
+        ):
+            return SUPERSEDED
         print(f"Embedding API activation and canary verified at {revision}")
         return 0
 

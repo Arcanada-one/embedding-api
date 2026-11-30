@@ -34,7 +34,7 @@ jobs:
           cache: pip
 
       - name: Install quality tools
-        run: python -m pip install --disable-pip-version-check ruff==0.12.11 pip-audit==2.9.0
+        run: python -m pip install --disable-pip-version-check ruff==0.12.11 pip-audit==2.9.0 PyYAML==6.0.4
 
       - name: Lint, format, test, and verify systemd network exposure
         run: |
@@ -115,6 +115,7 @@ jobs:
           python3 -m deploy.release_gate late "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA" "$RELEASE_SHA" \
             <<< "$release_credential"
       - name: Report activation failure to Ops Bot
+        id: activation-failure
         if: failure() && steps.activation.outcome == 'failure'
         shell: bash
         env:
