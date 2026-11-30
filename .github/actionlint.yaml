@@ -1,0 +1,11 @@
+self-hosted-runner:
+  labels:
+    - ci-general
+    - arcana-prod
+    - arcana-prd-embedding-deploy
+
+paths:
+  .github/workflows/ci.yml:
+    ignore:
+      # GitHub Actions supports queue: max. actionlint 1.7.12 predates it.
+      - '^unexpected key "queue" for "concurrency" section\.'

@@ -3,7 +3,7 @@
 import os
 
 MODEL_ID = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
-BIND_HOST = os.getenv("EMBEDDING_HOST", "100.70.137.104")  # Tailscale IP only
+BIND_HOST = os.getenv("EMBEDDING_HOST", "100.90.7.20")  # arcana-prd Tailscale IP only
 BIND_PORT = int(os.getenv("EMBEDDING_PORT", "8300"))
 MAX_BATCH_SIZE = int(os.getenv("EMBEDDING_MAX_BATCH", "64"))
 INFERENCE_BATCH_SIZE = int(os.getenv("EMBEDDING_INFERENCE_BATCH", "8"))
