@@ -1,12 +1,13 @@
 import json
 import os
+import stat
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from deploy import broker, release_gate
+from deploy import broker, notify_failure, prepare_cache, release_gate
 
 A = "a" * 40
 B = "b" * 40
@@ -104,31 +105,62 @@ class GateTest(unittest.TestCase):
 
     def test_workflow_shell_delivers_credential_only_on_stdin(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text().splitlines()
-        starts = [i for i, line in enumerate(workflow) if "printf " in line and '"$GITHUB_TOKEN"' in line]
-        self.assertEqual(len(starts), 2)
+        names = (
+            "Verify main tip and release qualification",
+            "Check the live main tip and invoke the release broker",
+        )
         with tempfile.TemporaryDirectory() as tmp:
-            helper = Path(tmp) / "python3"
-            helper.write_text(
-                "#!/usr/bin/python3\nimport json, os, sys\n"
-                "print(json.dumps([sys.argv[1:], os.getenv('GITHUB_TOKEN'), sys.stdin.read()]))\n"
+            boundary = (
+                "#!/usr/bin/python3\nimport os, sys\n"
+                f"if {FAKE_TOKEN!r} in os.environ.values():\n"
+                "    raise SystemExit('fixture credential reached an external process environment')\n"
             )
+            helper = Path(tmp) / "python3"
+            helper.write_text(boundary + "import json\nprint(json.dumps([sys.argv[1:], sys.stdin.read()]))\n")
             helper.chmod(0o700)
+            wrapper = Path(tmp) / "env"
+            wrapper.write_text(boundary + "os.execv('/usr/bin/env', ['env', *sys.argv[1:]])\n")
+            wrapper.chmod(0o700)
             env = {
-                **os.environ,
-                "PATH": f"{tmp}:{os.environ['PATH']}",
+                "PATH": f"{tmp}:{os.defpath}",
                 "GITHUB_TOKEN": FAKE_TOKEN,
+                "release_credential": FAKE_TOKEN,
                 "GITHUB_EVENT_NAME": "push",
                 "GITHUB_REF": release_gate.MAIN,
                 "GITHUB_SHA": A,
                 "RELEASE_SHA": A,
             }
-            for i in starts:
-                script = "\n".join(line.strip() for line in workflow[i - 1 : i + 2])
-                observed = json.loads(subprocess.check_output(["bash", "-ec", script], env=env))
-                argv, inherited, data = observed
-                self.assertNotIn(FAKE_TOKEN, argv)
-                self.assertIsNone(inherited)
-                self.assertEqual(data, FAKE_TOKEN + "\n")
+            for name in names:
+                with self.subTest(step=name):
+                    step = workflow.index(f"      - name: {name}")
+                    start = workflow.index("        run: |", step) + 1
+                    end = next(
+                        (
+                            i
+                            for i in range(start, len(workflow))
+                            if workflow[i] and not workflow[i].startswith(" " * 10)
+                        ),
+                        len(workflow),
+                    )
+                    script = "\n".join(line[10:] for line in workflow[start:end])
+                    result = subprocess.run(
+                        ["bash", "-aec", script], env=env, capture_output=True, text=True, check=False
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    argv, data = json.loads(result.stdout)
+                    self.assertNotIn(FAKE_TOKEN, argv)
+                    self.assertEqual(data, FAKE_TOKEN + "\n")
+
+    def test_nonstandard_json_constants_in_unchecked_fields_fail_closed(self):
+        valid = json.dumps({"ref": release_gate.MAIN, "object": {"type": "commit", "sha": A}})
+        connection = Mock()
+        with patch.object(release_gate.http.client, "HTTPSConnection", return_value=connection):
+            for literal in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(literal=literal):
+                    raw = (valid[:-1] + ',"unused":' + literal + "}").encode()
+                    connection.getresponse.return_value = Mock(status=200, read=Mock(return_value=raw))
+                    with self.assertRaisesRegex(RuntimeError, "malformed"):
+                        release_gate.live_tip(FAKE_TOKEN)
 
     def test_wrong_runner_or_host_blocks_before_broker_and_api(self):
         for runner, host in (("different-runner", release_gate.HOST), (release_gate.RUNNER, "different-host")):
@@ -143,6 +175,58 @@ class GateTest(unittest.TestCase):
                     release_gate.run("late", "push", release_gate.MAIN, A, A, FAKE_TOKEN)
                 api.assert_not_called()
                 activate.assert_not_called()
+
+
+class ReleaseOperationsTest(unittest.TestCase):
+    def test_prepare_cache_creates_only_missing_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "cache"
+            prepare_cache.prepare_directory(cache, os.getuid(), os.getgid())
+            self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o750)
+            with patch.object(prepare_cache.os, "chown") as chown, patch.object(Path, "chmod") as chmod:
+                prepare_cache.prepare_directory(cache, os.getuid(), os.getgid())
+                chown.assert_not_called()
+                chmod.assert_not_called()
+
+    def test_incompatible_and_symlink_caches_are_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "cache"
+            cache.mkdir()
+            cache.chmod(0o755)
+            alias = Path(tmp) / "alias"
+            alias.symlink_to(cache, target_is_directory=True)
+            for path in (cache, alias):
+                with self.subTest(path=path), self.assertRaisesRegex(broker.Refusal, "Root qualification"):
+                    prepare_cache.prepare_directory(path, os.getuid(), os.getgid())
+                self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o755)
+            self.assertTrue(alias.is_symlink())
+
+    def test_ops_bot_failure_event_is_bounded_and_never_follows_redirects(self):
+        connection = Mock()
+        with patch.object(notify_failure.http.client, "HTTPSConnection", return_value=connection) as tls:
+            for status in (204, 302):
+                with self.subTest(status=status):
+                    connection.getresponse.return_value = Mock(status=status)
+                    if status == 204:
+                        notify_failure.notify(FAKE_TOKEN, "123")
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "refused"):
+                            notify_failure.notify(FAKE_TOKEN, "123")
+        self.assertEqual(tls.call_args_list, [call("ops.arcanada.ai", timeout=10)] * 2)
+        self.assertEqual(connection.request.call_count, 2)
+        for request in connection.request.call_args_list:
+            self.assertEqual(request.args, ("POST", "/events"))
+            payload = json.loads(request.kwargs["body"])
+            self.assertEqual(payload["category"], "fatal")
+            self.assertEqual(payload["dedup_key"], "embedding-api-deploy-123")
+            self.assertNotIn(FAKE_TOKEN, request.kwargs["body"])
+
+    def test_workflow_keeps_production_fence_and_serializes_activation(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        deploy_job = workflow.split("\n  deploy:\n", 1)[1]
+        self.assertIn("group: deploy-embedding-api\n      queue: max\n      cancel-in-progress: false", deploy_job)
+        self.assertIn("group: embedding-api-production", deploy_job)
+        self.assertIn("labels: [self-hosted, Linux, arcana-prod, arcana-prd-embedding-deploy]", deploy_job)
 
 
 class BrokerTest(unittest.TestCase):

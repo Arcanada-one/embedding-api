@@ -36,7 +36,7 @@ jobs:
       - name: Install quality tools
         run: python -m pip install --disable-pip-version-check ruff==0.12.11 pip-audit==2.9.0
 
-      - name: Lint, format, and test
+      - name: Lint, format, test, and verify systemd network exposure
         run: |
           set -euo pipefail
           python -m ruff check .
@@ -62,6 +62,7 @@ jobs:
           persist-credentials: false
       - name: Verify main tip and release qualification
         id: admit
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
           RELEASE_ENABLED: ${{ vars.EMBEDDING_RELEASE_ENABLED }}
@@ -70,16 +71,24 @@ jobs:
           RELEASE_SHA: ${{ github.event_name == 'push' && github.sha || inputs.revision }}
         run: |
           set +x
-          printf '%s\n' "$GITHUB_TOKEN" | env -u GITHUB_TOKEN python3 -m deploy.release_gate \
-            early "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA" "$RELEASE_SHA"
+          set +a
+          unset release_credential
+          release_credential=${GITHUB_TOKEN:?}
+          unset GITHUB_TOKEN
+          python3 -m deploy.release_gate early "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA" "$RELEASE_SHA" \
+            <<< "$release_credential"
 
   deploy:
     name: Activate Embedding API
     if: github.ref == 'refs/heads/main' && needs.release-gate.outputs.revision != ''
     needs: release-gate
+    concurrency:
+      group: deploy-embedding-api
+      queue: max
+      cancel-in-progress: false
     runs-on:
       group: embedding-api-production
-      labels: [self-hosted, Linux, arcana-prd-embedding-deploy]
+      labels: [self-hosted, Linux, arcana-prod, arcana-prd-embedding-deploy]
     environment: embedding-api-production
     timeout-minutes: 50
     steps:
@@ -88,6 +97,8 @@ jobs:
           ref: ${{ needs.release-gate.outputs.revision }}
           persist-credentials: false
       - name: Check the live main tip and invoke the release broker
+        id: activation
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
           RELEASE_ENABLED: ${{ vars.EMBEDDING_RELEASE_ENABLED }}
@@ -97,5 +108,21 @@ jobs:
           RELEASE_RUNNER: ${{ runner.name }}
         run: |
           set +x
-          printf '%s\n' "$GITHUB_TOKEN" | env -u GITHUB_TOKEN python3 -m deploy.release_gate \
-            late "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA" "$RELEASE_SHA"
+          set +a
+          unset release_credential
+          release_credential=${GITHUB_TOKEN:?}
+          unset GITHUB_TOKEN
+          python3 -m deploy.release_gate late "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA" "$RELEASE_SHA" \
+            <<< "$release_credential"
+      - name: Report activation failure to Ops Bot
+        if: failure() && steps.activation.outcome == 'failure'
+        shell: bash
+        env:
+          OPSBOT_API_KEY: ${{ secrets.OPSBOT_API_KEY }}
+        run: |
+          set +x
+          set +a
+          unset notification_credential
+          notification_credential=${OPSBOT_API_KEY-}
+          unset OPSBOT_API_KEY
+          python3 -m deploy.notify_failure <<< "$notification_credential"

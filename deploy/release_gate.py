@@ -29,6 +29,10 @@ def json_object(fields):
     return result
 
 
+def reject_json_constant(_value):
+    raise ValueError("Nonstandard JSON constant")
+
+
 def live_tip(token: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,500}", token):
         raise RuntimeError("GitHub read credential is missing or malformed")
@@ -50,7 +54,7 @@ def live_tip(token: str) -> str:
         raw = response.read(65537)
         if len(raw) > 65536:
             raise ValueError("Oversized response")
-        result = json.loads(raw, object_pairs_hook=json_object)
+        result = json.loads(raw.decode("utf-8"), object_pairs_hook=json_object, parse_constant=reject_json_constant)
         target = result["object"]
         if result["ref"] != MAIN or target["type"] != "commit" or not is_revision(target["sha"]):
             raise ValueError("Wrong ref or Git object")

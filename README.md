@@ -100,6 +100,43 @@ binding and probes. Root host qualification is required before enabling it.
 `/health` includes the startup revision of a managed release, or `null` in an
 unversioned development checkout. For local development, bind to `127.0.0.1`.
 
+### Root qualification and activation
+
+Leave `EMBEDDING_RELEASE_ENABLED` unset until Root verifies the dedicated
+runner, effective sudo grant, installed broker and unit digests, the cache,
+and a healthy managed rollback revision. The production runner needs both
+`arcana-prod` and `arcana-prd-embedding-deploy` in the restricted
+`embedding-api-production` group. Removing `arcana-prod` blocks scheduling
+during maintenance. Configure `OPSBOT_API_KEY` in the production environment
+and qualify fatal failure delivery before enabling deployment.
+
+From the reviewed checkout on the qualified production host, prepare the service
+accounts before running these Root-only cache checks:
+
+```sh
+sudo /usr/bin/python3.12 -m deploy.prepare_cache
+sudo -u embedding-api test -r /var/cache/embedding-api/hub
+sudo -u embedding-api test -x /var/cache/embedding-api/hub
+df -h /var/cache/embedding-api
+```
+
+The helper creates missing directories with the dedicated service group and
+leaves every existing path's ownership and mode intact. If it refuses an
+existing path, confirm dedication, mount and ownership separately before any
+manual remediation. Check disk capacity and service-account access to the
+approved model before copying it. Leave existing model data in place.
+
+The GitHub `deploy-embedding-api` queue serializes activation jobs without
+cancelling the one in progress. Stale queued pushes skip at the live-tip gate.
+The Root broker takes `/run/embedding-api-release.lock` for the host transaction.
+A manual broker invocation uses the same lock. On contention the broker refuses
+immediately, so wait for the active transaction and dispatch the current SHA
+again. Retire the legacy uncoordinated deployment path before enabling.
+
+This deployment uses a systemd service with an explicit Gunicorn bind. The
+quality job checks the unit's bind and the app default directly. Datarim's
+reusable exposure lint accepts Compose files and systemd socket units.
+
 ## License
 
 MIT
