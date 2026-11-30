@@ -5,18 +5,27 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      revision:
+        description: Full current main SHA to test and deploy
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   quality:
+    name: quality
     # Datarim fork deny: refuse untrusted fork PR code on org self-hosted runners.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, Linux, X64, ci-general]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -32,8 +41,61 @@ jobs:
           set -euo pipefail
           python -m ruff check .
           python -m ruff format --check .
-          python -m compileall -q config.py main.py model.py tests
+          python -m compileall -q config.py main.py model.py revision.py deploy tests
           python -m unittest discover -s tests -v
 
       - name: Audit runtime requirements
         run: python -m pip_audit -r requirements.txt
+
+  release-gate:
+    name: Qualify main release
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: quality
+    runs-on: [self-hosted, Linux, X64, ci-general]
+    timeout-minutes: 5
+    outputs:
+      revision: ${{ steps.admit.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify main tip and release qualification
+        id: admit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_ENABLED: ${{ vars.EMBEDDING_RELEASE_ENABLED }}
+          BROKER_SHA256: ${{ vars.EMBEDDING_BROKER_SHA256 }}
+          UNIT_SHA256: ${{ vars.EMBEDDING_UNIT_SHA256 }}
+          RELEASE_SHA: ${{ github.event_name == 'push' && github.sha || inputs.revision }}
+        run: |
+          set +x
+          printf '%s\n' "$GITHUB_TOKEN" | env -u GITHUB_TOKEN python3 -m deploy.release_gate \
+            early "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA" "$RELEASE_SHA"
+
+  deploy:
+    name: Activate Embedding API
+    if: github.ref == 'refs/heads/main' && needs.release-gate.outputs.revision != ''
+    needs: release-gate
+    runs-on:
+      group: embedding-api-production
+      labels: [self-hosted, Linux, arcana-prd-embedding-deploy]
+    environment: embedding-api-production
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.release-gate.outputs.revision }}
+          persist-credentials: false
+      - name: Check the live main tip and invoke the release broker
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_ENABLED: ${{ vars.EMBEDDING_RELEASE_ENABLED }}
+          BROKER_SHA256: ${{ vars.EMBEDDING_BROKER_SHA256 }}
+          UNIT_SHA256: ${{ vars.EMBEDDING_UNIT_SHA256 }}
+          RELEASE_SHA: ${{ needs.release-gate.outputs.revision }}
+          RELEASE_RUNNER: ${{ runner.name }}
+        run: |
+          set +x
+          printf '%s\n' "$GITHUB_TOKEN" | env -u GITHUB_TOKEN python3 -m deploy.release_gate \
+            late "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA" "$RELEASE_SHA"

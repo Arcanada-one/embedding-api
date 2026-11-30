@@ -1,0 +1,42 @@
+[Unit]
+Description=Embedding API
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=embedding-api
+Group=embedding-api
+WorkingDirectory=/opt/embedding-api/current
+ExecStart=/opt/embedding-api/current/.venv/bin/python -m gunicorn main:app --workers 2 --worker-class uvicorn_worker.UvicornWorker --bind 100.90.7.20:8300 --timeout 900 --graceful-timeout 900 --keep-alive 5
+Restart=always
+RestartSec=5
+
+Environment=EMBEDDING_MODEL=BAAI/bge-m3
+Environment=EMBEDDING_HOST=100.90.7.20
+Environment=EMBEDDING_PORT=8300
+Environment=EMBEDDING_REQUIRE_REVISION=1
+Environment=EMBEDDING_TRUST_REMOTE=false
+Environment=EMBEDDING_MAX_BATCH=64
+Environment=EMBEDDING_INFERENCE_BATCH=8
+Environment=HF_HOME=/var/cache/embedding-api
+Environment=HF_HUB_CACHE=/var/cache/embedding-api/hub
+Environment=HF_HUB_OFFLINE=1
+Environment=TRANSFORMERS_OFFLINE=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=OMP_NUM_THREADS=6
+Environment=MKL_NUM_THREADS=6
+Environment=OPENBLAS_NUM_THREADS=6
+Environment=TOKENIZERS_PARALLELISM=false
+
+MemoryHigh=8G
+MemoryMax=10G
+MemorySwapMax=0
+CPUQuota=600%
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

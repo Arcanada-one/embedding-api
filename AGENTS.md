@@ -18,7 +18,7 @@
 
 ## Infrastructure
 
-- Server: arcana-kb (135.181.222.38), Tailscale IP 100.70.137.104
+- Documented deployment target: arcana-prd, Tailscale IP 100.90.7.20
 - Port: 8300
 - systemd: `embedding-api.service`
 - Code: `/opt/embedding-api/`
@@ -28,7 +28,7 @@
 ```bash
 ruff check *.py
 ruff format *.py
-uvicorn main:app --host 0.0.0.0 --port 8300 --workers 3
+uvicorn main:app --host 127.0.0.1 --port 8300
 ```
 
 ## Task Prefix

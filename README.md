@@ -74,7 +74,7 @@ Environment variables (prefix-free):
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `EMBEDDING_MODEL` | `BAAI/bge-m3` | HuggingFace model ID |
-| `EMBEDDING_HOST` | `100.70.137.104` | Bind address |
+| `EMBEDDING_HOST` | `100.90.7.20` | Tailscale bind address on arcana-prd |
 | `EMBEDDING_PORT` | `8300` | Bind port |
 | `EMBEDDING_FP16` | `true` | Use FP16 (~2x RAM savings) |
 | `EMBEDDING_MAX_BATCH` | `64` | Max batch size (dense/sparse) |
@@ -94,9 +94,11 @@ Each worker holds its own copy of the model.
 
 ## Deployment status
 
-Version 2.2.1 is deployed on the Tailscale-only Arcana-KB service. The live
-OpenAPI document exposes five embedding modes plus health, metrics, and
-warmup routes. This repository does not provide a public internet endpoint.
+The infrastructure migration record identifies arcana-prd and the Tailscale
+endpoint at `100.90.7.20:8300`. The release workflow uses that mesh address for
+binding and probes. Root host qualification is required before enabling it.
+`/health` includes the startup revision of a managed release, or `null` in an
+unversioned development checkout. For local development, bind to `127.0.0.1`.
 
 ## License
 

@@ -19,11 +19,13 @@ from model import (
     get_dimension,
     get_model,
 )
+from revision import read_release_revision
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("embedding-api")
 
 app = FastAPI(title="Embedding API", version="2.2.1")
+_release_revision: str | None = None
 
 # ── Per-worker metrics (reset on restart) ───────────────────────────
 _metrics: dict[str, list[float] | int] = defaultdict(lambda: 0)
@@ -132,6 +134,8 @@ def _usage(texts: list[str]) -> Usage:
 
 @app.on_event("startup")
 def startup():
+    global _release_revision
+    _release_revision = read_release_revision(required=os.getenv("EMBEDDING_REQUIRE_REVISION") == "1")
     logger.info(f"Loading model: {MODEL_ID} (fp16={USE_FP16})")
     t0 = time.time()
     get_model()
@@ -153,6 +157,7 @@ def health():
         "dimension": get_dimension(),
         "fp16": USE_FP16,
         "ram_mb": ram_mb,
+        "revision": _release_revision,
     }
 
 
