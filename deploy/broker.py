@@ -98,6 +98,8 @@ def http_json(path: str, timeout: float, payload=None):
         str(timeout),
         "--max-filesize",
         "262144",
+        "--write-out",
+        "\n%{http_code}",
         f"http://{ADDRESS}:{PORT}{path}",
     ]
     data = None
@@ -116,7 +118,12 @@ def http_json(path: str, timeout: float, payload=None):
         )
     except subprocess.SubprocessError:
         raise OSError("Service is not ready") from None
-    return json.loads(result.stdout)
+    body, _, status = result.stdout.rpartition(b"\n")
+    if status != b"200":
+        raise OSError("Service is not ready")
+    if len(body) > 262144:
+        raise Refusal("Oversized readiness response")
+    return json.loads(body)
 
 
 def validate_health(health, revision: str):

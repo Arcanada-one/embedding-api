@@ -194,6 +194,16 @@ class BrokerTest(unittest.TestCase):
         with self.assertRaisesRegex(broker.Refusal, "expected ready embedding model"):
             broker.validate_health({**health, "dimension": 0}, A)
 
+    def test_probe_requires_http_200_at_the_fixed_mesh_address(self):
+        with (
+            patch.object(broker.subprocess, "run", return_value=Mock(stdout=b"{}\n302")) as curl,
+            self.assertRaises(OSError),
+        ):
+            broker.http_json("/health", 5)
+        argv = curl.call_args.args[0]
+        self.assertIn(f"http://{broker.ADDRESS}:{broker.PORT}/health", argv)
+        self.assertNotIn("--location", argv)
+
     def test_wrong_or_missing_revision_restores_prior_unit_link_and_readiness(self):
         previous_health = {"status": "ok", "revision": A, "model": broker.MODEL, "dimension": 1024}
         canary = {"model": broker.MODEL, "data": [{"index": 0, "dense": [0.25] * 1024, "sparse_weights": {"3": 0.2}}]}
