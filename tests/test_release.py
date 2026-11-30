@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from deploy import broker, notify_failure, prepare_cache, release_gate
@@ -178,6 +179,37 @@ class GateTest(unittest.TestCase):
 
 
 class ReleaseOperationsTest(unittest.TestCase):
+    def test_cache_preflight_refuses_untrusted_script_and_parents_before_cache_work(self):
+        script = Path("/usr/local/share/embedding-api/.prepare_cache.fixture")
+        cases = (
+            (script, 0, stat.S_IFREG | 0o666),
+            (script, 1000, stat.S_IFREG | 0o600),
+            (script.parent, 0, stat.S_IFDIR | 0o775),
+            (script.parent, 1000, stat.S_IFDIR | 0o755),
+            (script.parent, 0, stat.S_IFLNK | 0o777),
+        )
+        for unsafe_path, owner, mode in cases:
+
+            def metadata(path, unsafe_path=unsafe_path, owner=owner, mode=mode):
+                if path == unsafe_path:
+                    return SimpleNamespace(st_uid=owner, st_mode=mode)
+                kind = stat.S_IFREG if path == script else stat.S_IFDIR
+                return SimpleNamespace(st_uid=0, st_mode=kind | 0o700)
+
+            with (
+                self.subTest(path=unsafe_path, owner=owner, mode=mode),
+                patch.object(prepare_cache, "__file__", str(script)),
+                patch.object(prepare_cache.os, "geteuid", return_value=0),
+                patch.object(Path, "lstat", metadata),
+                patch.object(prepare_cache.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=123)) as group,
+                patch.object(prepare_cache, "prepare_directory") as prepare,
+                patch("builtins.print") as message,
+            ):
+                self.assertEqual(prepare_cache.main(), 1)
+                self.assertIn(str(unsafe_path), message.call_args.args[0])
+                group.assert_not_called()
+                prepare.assert_not_called()
+
     def test_prepare_cache_creates_only_missing_directories(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp) / "cache"
@@ -196,7 +228,7 @@ class ReleaseOperationsTest(unittest.TestCase):
             alias = Path(tmp) / "alias"
             alias.symlink_to(cache, target_is_directory=True)
             for path in (cache, alias):
-                with self.subTest(path=path), self.assertRaisesRegex(broker.Refusal, "Root qualification"):
+                with self.subTest(path=path), self.assertRaisesRegex(prepare_cache.Refusal, "Root qualification"):
                     prepare_cache.prepare_directory(path, os.getuid(), os.getgid())
                 self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o755)
             self.assertTrue(alias.is_symlink())

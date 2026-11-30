@@ -110,13 +110,52 @@ and a healthy managed rollback revision. The production runner needs both
 during maintenance. Configure `OPSBOT_API_KEY` in the production environment
 and qualify fatal failure delivery before enabling deployment.
 
-From the reviewed checkout on the qualified production host, prepare the service
-accounts before running these Root-only cache checks:
+Prepare the service accounts and qualify the existing Root-owned staging
+directory `/usr/local/share/embedding-api` used for the broker's unit template.
+Supply the reviewed `deploy/prepare_cache.py` as the first argument and its
+SHA-256 from the exact-head release handoff as the second. The block checks
+every staging directory before copying, checks the staged file and its digest
+before execution, and deletes the temporary copy on exit. The standalone helper
+uses only Python's standard library.
+
+```bash
+sudo /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/bash -s -- \
+  /absolute/path/to/reviewed/prepare_cache.py REVIEWED_PREPARE_CACHE_SHA256 <<'ROOT'
+set -euo pipefail
+
+require_protected() {
+    local path=$1 kind=$2 owner mode
+    if [[ -L $path ]] || { [[ $kind == dir ]] && [[ ! -d $path ]]; } ||
+        { [[ $kind == file ]] && [[ ! -f $path ]]; }; then
+        printf 'Unsafe cache preflight path: %s\n' "$path" >&2
+        return 1
+    fi
+    read -r owner mode < <(/usr/bin/stat -c '%u %a' -- "$path")
+    if [[ $owner != 0 || ! $mode =~ ^[0-7]{3,4}$ ]] || (( (8#$mode & 8#022) != 0 )); then
+        printf 'Root-owned, write-protected path required: %s\n' "$path" >&2
+        return 1
+    fi
+}
+
+[[ $2 =~ ^[0-9a-f]{64}$ ]]
+directory=/usr/local/share/embedding-api
+for parent in / /usr /usr/local /usr/local/share "$directory"; do
+    require_protected "$parent" dir
+done
+staged=$(/usr/bin/mktemp -- "$directory/.prepare_cache.XXXXXX")
+trap '/usr/bin/rm -f -- "$staged"' EXIT
+/usr/bin/install -T -o root -g root -m 0600 -- "$1" "$staged"
+require_protected "$staged" file
+printf '%s  %s\n' "$2" "$staged" | /usr/bin/sha256sum --strict --check
+/usr/bin/python3.12 -I -P -S "$staged"
+ROOT
+```
+
+After the preflight succeeds, check traversal, readability and capacity:
 
 ```sh
-sudo /usr/bin/python3.12 -m deploy.prepare_cache
-sudo -u embedding-api test -r /var/cache/embedding-api/hub
-sudo -u embedding-api test -x /var/cache/embedding-api/hub
+sudo -u embedding-api /usr/bin/test -r /var/cache/embedding-api/hub
+sudo -u embedding-api /usr/bin/test -x /var/cache/embedding-api/hub
 df -h /var/cache/embedding-api
 ```
 
