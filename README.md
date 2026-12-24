@@ -2,7 +2,7 @@
 
 > **One human life matters**
 
-OpenAI-compatible self-hosted embedding API powered by [BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3). Part of the [Arcanada Ecosystem](https://arcanada.one).
+OpenAI-compatible self-hosted embedding API powered by [BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3).
 
 ## Features
 
@@ -97,6 +97,10 @@ Each worker holds its own copy of the model.
 Version 2.2.1 is deployed on the Tailscale-only Arcana-KB service. The live
 OpenAPI document exposes five embedding modes plus health, metrics, and
 warmup routes. This repository does not provide a public internet endpoint.
+
+## About
+
+Embedding API is a project of the Laboratory of Autonomous Systems and Technologies (LAST), Arcanada: <https://arcanada.ai/en/>. Contact: mail@arcanada.ai.
 
 ## License
 
