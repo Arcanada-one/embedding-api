@@ -86,6 +86,55 @@ def get_model() -> BGEM3FlagModel:
     return _model
 
 
+def _same_inputs(first: Any, second: Any) -> bool:
+    return first.keys() == second.keys() and all(
+        first[name].shape == second[name].shape and bool((first[name] == second[name]).all()) for name in first
+    )
+
+
+@contextmanager
+def _one_pass_per_input(model: Any) -> Iterator[None]:
+    """Compute a sub-batch once although FlagEmbedding asks for its first one twice.
+
+    FlagEmbedding 1.4.2, encode_single_device, runs a forward pass over the first sub-batch only to
+    find a batch size that fits in memory, drops the result and then encodes the same tensors again.
+    Within one encode call the result of that first pass is kept and handed to the identical second
+    request. Nothing is kept between calls. A request that differs in any tensor or flag is computed.
+    """
+    module = getattr(model, "model", None)
+    if module is None:
+        yield
+        return
+    compute = module.forward
+    kept: list[tuple[Any, dict[str, Any], Any]] = []
+    calls = 0
+
+    def forward(inputs: Any, **flags: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        wanted = {name: value for name, value in flags.items() if value is not None}
+        if kept:
+            seen_inputs, seen_flags, output = kept.pop()
+            if seen_flags == wanted and _same_inputs(seen_inputs, inputs):
+                return output
+        output = compute(inputs, **flags)
+        if calls == 1:  # only the probe is kept
+            kept.append((inputs, wanted, output))
+        return output
+
+    module.forward = forward
+    try:
+        yield
+    finally:
+        del module.forward
+        kept.clear()
+
+
+def _encode(model: Any, texts: list[str], **wanted: bool) -> dict[str, Any]:
+    with _one_pass_per_input(model):
+        return model.encode(texts, **wanted)
+
+
 def _microbatch(texts: list[str], encode_batch: Callable[[list[str]], list[Any]]) -> list[Any]:
     """Serialize singleton-model access and cap each inference allocation.
 
@@ -106,7 +155,7 @@ def encode_dense(texts: list[str]) -> list[list[float]]:
     model = get_model()
 
     def encode_batch(batch: list[str]) -> list[list[float]]:
-        output = model.encode(batch, return_dense=True, return_sparse=False, return_colbert_vecs=False)
+        output = _encode(model, batch, return_dense=True, return_sparse=False, return_colbert_vecs=False)
         return output["dense_vecs"].tolist()
 
     return _microbatch(texts, encode_batch)
@@ -117,7 +166,8 @@ def encode_dense_sparse(texts: list[str]) -> dict[str, list[Any]]:
     model = get_model()
 
     def encode_batch(batch: list[str]) -> list[dict[str, Any]]:
-        output = model.encode(
+        output = _encode(
+            model,
             batch,
             return_dense=True,
             return_sparse=True,
@@ -142,7 +192,7 @@ def encode_sparse(texts: list[str]) -> list[dict]:
     model = get_model()
 
     def encode_batch(batch: list[str]) -> list[dict]:
-        output = model.encode(batch, return_dense=False, return_sparse=True, return_colbert_vecs=False)
+        output = _encode(model, batch, return_dense=False, return_sparse=True, return_colbert_vecs=False)
         return output["lexical_weights"]
 
     return _microbatch(texts, encode_batch)
@@ -152,7 +202,7 @@ def encode_colbert(texts: list[str]) -> list[list[list[float]]]:
     model = get_model()
 
     def encode_batch(batch: list[str]) -> list[list[list[float]]]:
-        output = model.encode(batch, return_dense=False, return_sparse=False, return_colbert_vecs=True)
+        output = _encode(model, batch, return_dense=False, return_sparse=False, return_colbert_vecs=True)
         return [v.tolist() for v in output["colbert_vecs"]]
 
     return _microbatch(texts, encode_batch)
@@ -162,7 +212,7 @@ def encode_hybrid(texts: list[str]) -> dict:
     model = get_model()
 
     def encode_batch(batch: list[str]) -> list[dict[str, Any]]:
-        output = model.encode(batch, return_dense=True, return_sparse=True, return_colbert_vecs=True)
+        output = _encode(model, batch, return_dense=True, return_sparse=True, return_colbert_vecs=True)
         return [
             {
                 "dense": output["dense_vecs"][i].tolist(),

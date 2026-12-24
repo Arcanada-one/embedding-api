@@ -85,6 +85,59 @@ class _SteppedModel:
             self._changed.notify_all()
 
 
+class _Ids(list):
+    """Just enough of a tensor for comparing two requests."""
+
+    @property
+    def shape(self):
+        return (len(self),)
+
+    def __eq__(self, other):
+        return _Ids(a == b for a, b in zip(self, other, strict=True))
+
+    def all(self):
+        return all(bool(item) for item in self)
+
+
+class _TorchModule:
+    def __init__(self) -> None:
+        self.computed = []
+        self.fail = False
+
+    def __call__(self, inputs, **flags):
+        return self.forward(inputs, **flags)
+
+    def forward(self, inputs, return_dense=True, return_sparse=False, return_colbert_vecs=False, truncate_dim=None):
+        if self.fail:
+            raise ValueError("stand-in failure")
+        texts = list(inputs["input_ids"])
+        self.computed.append(texts)
+        return {"dense": [f"dense:{text}" for text in texts], "sparse": [{text: 1.0} for text in texts]}
+
+
+class _ProbingModel:
+    """Calls its torch module the way FlagEmbedding 1.4.2 encode_single_device does."""
+
+    def __init__(self, batch_size=256) -> None:
+        self.model = _TorchModule()
+        self.batch_size = batch_size
+
+    def encode(self, texts, **flags):
+        ordered = sorted(texts, key=len, reverse=True)
+        size = self.batch_size
+        self.model({"input_ids": _Ids(ordered[:size])}, **flags)  # probe, result dropped
+        dense, sparse = {}, {}
+        for start in range(0, len(ordered), size):
+            part = ordered[start : start + size]
+            output = self.model({"input_ids": _Ids(part)}, **flags, truncate_dim=None)
+            dense.update(zip(part, output["dense"], strict=True))
+            sparse.update(zip(part, output["sparse"], strict=True))
+        return {
+            "dense_vecs": _Array([_Array([dense[text]]) for text in texts]),
+            "lexical_weights": [sparse[text] for text in texts],
+        }
+
+
 # Used where the code under test gives no sign that a started thread is waiting.
 _SETTLE_SECONDS = 0.5
 
@@ -215,6 +268,33 @@ class ModelConcurrencyTest(unittest.TestCase):
         query = pool.submit(self.model_module.encode_dense, ["q"])
         self.assertEqual(after.result(timeout=5), [["c0"], ["c1"]])
         self.assertEqual(query.result(timeout=5), [["q"]])
+
+    def _probing(self, batch_size=256):
+        model = _ProbingModel(batch_size)
+        self.model_module._model = model
+        return model
+
+    def test_each_part_is_computed_once(self) -> None:
+        model = self._probing()
+        self.model_module.INFERENCE_BATCH_SIZE = 2
+        output = self.model_module.encode_dense_sparse(["a", "bbb", "cc"])
+        self.assertEqual(model.model.computed, [["bbb", "a"], ["cc"]])
+        self.assertEqual(output["dense"], [["dense:a"], ["dense:bbb"], ["dense:cc"]])
+        self.assertEqual(output["sparse"], [{"a": 1.0}, {"bbb": 1.0}, {"cc": 1.0}])
+
+    def test_nothing_is_reused_between_calls_and_other_sub_batches_are_computed(self) -> None:
+        model = self._probing(batch_size=2)
+        self.model_module.encode_dense(["aaaa", "bbb", "cc"])
+        self.model_module.encode_dense(["aaaa", "bbb", "cc"])
+        self.assertEqual(model.model.computed, [["aaaa", "bbb"], ["cc"]] * 2)
+        self.assertNotIn("forward", vars(model.model))
+
+    def test_model_is_left_as_found_after_a_failed_call(self) -> None:
+        model = self._probing()
+        model.model.fail = True
+        with self.assertRaises(ValueError):
+            self.model_module.encode_dense(["a"])
+        self.assertNotIn("forward", vars(model.model))
 
 
 if __name__ == "__main__":
