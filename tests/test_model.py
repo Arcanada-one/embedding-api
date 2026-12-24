@@ -40,6 +40,55 @@ class _InstrumentedModel:
         return output
 
 
+class _SteppedModel:
+    """Stand-in model: every encode call stays inside until the test lets it go."""
+
+    def __init__(self) -> None:
+        self.calls = []
+        self.active = 0
+        self.max_active = 0
+        self.fail_on = None
+        self.free = False
+        self._changed = threading.Condition()
+        self._allowed = 0
+
+    def encode(self, texts, **kwargs):
+        with self._changed:
+            self.calls.append(list(texts))
+            number = len(self.calls)
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            self._changed.notify_all()
+            self._changed.wait_for(lambda: self.free or self._allowed >= number, timeout=10)
+            self.active -= 1
+        if self.fail_on in texts:
+            raise ValueError("stand-in failure")
+        output = {}
+        if kwargs.get("return_dense"):
+            output["dense_vecs"] = _Array([_Array([text]) for text in texts])
+        if kwargs.get("return_sparse"):
+            output["lexical_weights"] = [{text: 1.0} for text in texts]
+        return output
+
+    def wait_calls(self, count) -> bool:
+        with self._changed:
+            return self._changed.wait_for(lambda: len(self.calls) >= count, timeout=5)
+
+    def step(self) -> None:
+        with self._changed:
+            self._allowed += 1
+            self._changed.notify_all()
+
+    def run_free(self) -> None:
+        with self._changed:
+            self.free = True
+            self._changed.notify_all()
+
+
+# Used where the code under test gives no sign that a started thread is waiting.
+_SETTLE_SECONDS = 0.5
+
+
 class ModelConcurrencyTest(unittest.TestCase):
     def setUp(self) -> None:
         source_dir = Path(__file__).parent
@@ -84,6 +133,88 @@ class ModelConcurrencyTest(unittest.TestCase):
             output["sparse"],
             [{"0": 0.0}, {"1": 1.0}, {"0": 0.0}],
         )
+
+    def _stepped(self, part_size=2):
+        model = _SteppedModel()
+        self.model_module._model = model
+        self.model_module.INFERENCE_BATCH_SIZE = part_size
+        pool = ThreadPoolExecutor(max_workers=16)
+        self.addCleanup(pool.shutdown)
+        self.addCleanup(model.run_free)  # cleanups run last-in first-out
+        return model, pool
+
+    def _wait_queued(self, count) -> None:
+        """Return when `count` one-text requests are waiting for the model."""
+        gate = getattr(self.model_module, "_gate", None)
+        if gate is None:  # code without the gate: nothing to ask
+            time.sleep(_SETTLE_SECONDS)
+            return
+        deadline = time.monotonic() + 5
+        while gate._urgent_waiting < count:
+            self.assertLess(time.monotonic(), deadline, "one-text requests did not reach the gate")
+            time.sleep(0.005)
+
+    def test_one_text_request_waits_for_at_most_one_part_of_a_batch(self) -> None:
+        batch = ["b0", "b1", "b2", "b3", "b4", "b5"]
+        for name in ("encode_dense", "encode_sparse", "encode_dense_sparse"):
+            with self.subTest(query_call=name):
+                model, pool = self._stepped()
+                try:
+                    long = pool.submit(self.model_module.encode_dense_sparse, batch)
+                    self.assertTrue(model.wait_calls(1))
+                    query = pool.submit(getattr(self.model_module, name), ["q"])
+                    self._wait_queued(1)
+                    self.assertEqual(len(model.calls), 1, "the query must not overlap the running part")
+                    model.step()
+                    self.assertTrue(model.wait_calls(2))
+                    self.assertEqual(model.calls[1], ["q"])
+                    model.step()
+                    query.result(timeout=5)
+                    self.assertFalse(long.done())
+                    self.assertTrue(model.wait_calls(3))
+                    model.run_free()
+                    long.result(timeout=5)
+                    self.assertEqual(model.calls, [["b0", "b1"], ["q"], ["b2", "b3"], ["b4", "b5"]])
+                    self.assertEqual(long.result(timeout=5)["dense"], [[text] for text in batch])
+                    self.assertEqual(long.result()["sparse"], [{text: 1.0} for text in batch])
+                    self.assertEqual(model.max_active, 1)
+                finally:
+                    model.run_free()
+
+    def test_stream_of_one_text_requests_does_not_stop_a_batch(self) -> None:
+        model, pool = self._stepped()
+        long = pool.submit(self.model_module.encode_dense, ["b0", "b1", "b2", "b3"])
+        self.assertTrue(model.wait_calls(1))
+        queries = [pool.submit(self.model_module.encode_dense, [f"q{i}"]) for i in range(6)]
+        self._wait_queued(6)
+        model.run_free()
+        for future in [long, *queries]:
+            future.result(timeout=5)
+        kinds = ["batch" if len(call) > 1 else "query" for call in model.calls]
+        self.assertEqual(kinds, ["batch"] + ["query"] * 4 + ["batch"] + ["query"] * 2)
+
+    def test_two_batches_do_not_mix_their_parts(self) -> None:
+        model, pool = self._stepped()
+        first = pool.submit(self.model_module.encode_dense, ["a0", "a1", "a2"])
+        self.assertTrue(model.wait_calls(1))
+        second = pool.submit(self.model_module.encode_dense, ["c0", "c1", "c2"])
+        time.sleep(_SETTLE_SECONDS)
+        model.run_free()
+        first.result(timeout=5)
+        second.result(timeout=5)
+        self.assertEqual(model.calls, [["a0", "a1"], ["a2"], ["c0", "c1"], ["c2"]])
+
+    def test_failed_part_does_not_keep_the_model_taken(self) -> None:
+        model, pool = self._stepped()
+        model.run_free()
+        model.fail_on = "b2"
+        long = pool.submit(self.model_module.encode_dense, ["b0", "b1", "b2", "b3"])
+        with self.assertRaises(ValueError):
+            long.result(timeout=5)
+        after = pool.submit(self.model_module.encode_dense, ["c0", "c1"])
+        query = pool.submit(self.model_module.encode_dense, ["q"])
+        self.assertEqual(after.result(timeout=5), [["c0"], ["c1"]])
+        self.assertEqual(query.result(timeout=5), [["q"]])
 
 
 if __name__ == "__main__":

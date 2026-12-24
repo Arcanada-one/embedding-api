@@ -2,16 +2,81 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from threading import Lock
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
+from threading import Condition, Lock
 from typing import Any
 
 from FlagEmbedding import BGEM3FlagModel
 
 from config import INFERENCE_BATCH_SIZE, MODEL_ID, USE_FP16
 
+# One-text requests that may pass between two parts before a waiting batch gets its next part.
+URGENT_BURST = 4
+
+
+class _PartGate:
+    """One encode call at a time; a waiting one-text request goes before the next batch part.
+
+    threading.Lock is not fair: a batch that releases and re-acquires it between parts
+    can overtake a query that was already waiting. The counts below make the order explicit.
+    """
+
+    def __init__(self) -> None:
+        # Requests with more than one text still run one after another, as whole requests.
+        self._batch_lock = Lock()
+        self._changed = Condition()
+        self._busy = False
+        self._batch_open = False
+        self._urgent_waiting = 0
+        self._passed = 0
+
+    def _urgent_may_start(self) -> bool:
+        return not self._busy and not (self._batch_open and self._passed >= URGENT_BURST)
+
+    def _batch_may_start(self) -> bool:
+        return not self._busy and (not self._urgent_waiting or self._passed >= URGENT_BURST)
+
+    @contextmanager
+    def batch(self) -> Iterator[None]:
+        """Held for a whole multi-text request."""
+        with self._batch_lock:
+            with self._changed:
+                self._batch_open = True
+                self._passed = 0
+            try:
+                yield
+            finally:
+                with self._changed:
+                    self._batch_open = False
+                    self._changed.notify_all()
+
+    @contextmanager
+    def part(self, urgent: bool) -> Iterator[None]:
+        """Held for one encode call."""
+        with self._changed:
+            if urgent:
+                self._urgent_waiting += 1
+                try:
+                    self._changed.wait_for(self._urgent_may_start)
+                finally:
+                    self._urgent_waiting -= 1
+                if self._batch_open:
+                    self._passed += 1
+            else:
+                self._changed.wait_for(self._batch_may_start)
+                self._passed = 0
+            self._busy = True
+        try:
+            yield
+        finally:
+            with self._changed:
+                self._busy = False
+                self._changed.notify_all()
+
+
 _model: BGEM3FlagModel | None = None
-_inference_lock = Lock()
+_gate = _PartGate()
 
 
 def get_model() -> BGEM3FlagModel:
@@ -22,13 +87,18 @@ def get_model() -> BGEM3FlagModel:
 
 
 def _microbatch(texts: list[str], encode_batch: Callable[[list[str]], list[Any]]) -> list[Any]:
-    """Serialize singleton-model access and cap each inference allocation."""
+    """Serialize singleton-model access and cap each inference allocation.
+
+    FastAPI runs sync handlers in a thread pool, so requests overlap even with one Uvicorn
+    worker. The gate is taken per part, so BGE-M3 never receives overlapping encode calls and
+    a one-text request (a search query) waits for one part, not for the whole batch.
+    """
     results: list[Any] = []
-    # FastAPI executes sync handlers in a thread pool even with one Uvicorn worker.
-    # Lock the full request so BGE-M3 never receives overlapping encode calls.
-    with _inference_lock:
+    urgent = len(texts) == 1
+    with nullcontext() if urgent else _gate.batch():
         for offset in range(0, len(texts), INFERENCE_BATCH_SIZE):
-            results.extend(encode_batch(texts[offset : offset + INFERENCE_BATCH_SIZE]))
+            with _gate.part(urgent):
+                results.extend(encode_batch(texts[offset : offset + INFERENCE_BATCH_SIZE]))
     return results
 
 
